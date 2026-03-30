@@ -1,0 +1,368 @@
+#!/usr/bin/env bun
+/**
+ * pw — Vision-driven browser automation CLI.
+ *
+ * Thin client that spawns a pw-server.ts (Playwright HTTP server) and sends commands to it.
+ *
+ * Usage:
+ *   pw launch [flags]                  # Start browser, prints sessionId
+ *   pw <sessionId> navigate <url>      # Send command to session
+ *   pw <sessionId> screenshot ./s.png
+ *   pw <sessionId> close
+ *   pw sessions                        # List active sessions
+ */
+
+import { existsSync, readFileSync, readdirSync, mkdirSync, unlinkSync } from "fs";
+import { join } from "path";
+import { randomBytes } from "crypto";
+
+const SESSIONS_DIR = join(import.meta.dir, ".sessions");
+mkdirSync(SESSIONS_DIR, { recursive: true });
+
+function readSession(id: string): { port: number; pid: number } | null {
+  const f = join(SESSIONS_DIR, `${id}.json`);
+  if (!existsSync(f)) return null;
+  try {
+    return JSON.parse(readFileSync(f, "utf-8"));
+  } catch { return null; }
+}
+
+async function sendCommand(port: number, cmd: string, args: string[]): Promise<string> {
+  const resp = await fetch(`http://localhost:${port}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cmd, args }),
+  });
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(text);
+  return text;
+}
+
+// ── parse args ──────────────────────────────────────────────────────────────
+const rawArgs = process.argv.slice(2);
+
+if (!rawArgs[0]) {
+  console.error(`Usage: pw <command> [args...]
+
+Session Management:
+  launch [flags]                            Start new browser, returns sessionId
+  sessions                                  List active sessions
+  <sessionId> close                         Close a session
+
+Launch Flags:
+  --session-dir <dir>                       Session artifacts directory (default: test-reports)
+  --executable-path <path>                  Custom browser binary (or PW_EXECUTABLE_PATH env)
+  --headless                                Run headless (or PW_HEADLESS=1 env)
+  --viewport <WxH>                          Viewport size (default: 1440x900, or PW_VIEWPORT env)
+
+All other commands: <sessionId> <command> [args...]
+
+Mouse (coordinates-first — primary interaction):
+  mouse click <x> <y> [button]              Click at viewport coordinates
+  mouse dblclick <x> <y>                    Double-click at coordinates
+  mouse move <x> <y>                        Move mouse / hover
+  mouse down [button]                       Press and hold mouse button
+  mouse up [button]                         Release mouse button
+  mouse wheel <deltaY> [deltaX]             Scroll (positive = down)
+  hovershot <x> <y> [path] [wait-ms]        Hover → wait → screenshot (single menu level)
+  hovermenu <x1,y1> <x2,y2> ... [--click] [--wait <ms>] [--screenshot-dir <dir>]
+                                            Navigate entire cascading menu chain atomically
+
+Keyboard (types at whatever has focus):
+  keyboard type <text>                      Type with keystroke delay
+  keyboard press <key>                      Press key (Enter, Tab, Control+a, etc.)
+  keyboard down <key>                       Hold key down
+  keyboard up <key>                         Release key
+  keyboard inserttext <text>                Insert text without key events
+
+Locate (unified element discovery — replaces inspect/measure/measureall/annotate):
+  locate                                    All interactive elements with coords (cross-frame)
+  locate <selector>                         One element → { x, y, w, h, cx, cy, frame }
+  locate <selector> --screenshot [path]     One element + crosshair screenshot
+  locate --screenshot [path]                All elements + annotated screenshot
+
+Navigation:
+  navigate <url>                            Go to URL
+  refresh | back | forward                  Browser navigation
+
+Selector-Based Interaction (fallback):
+  click <selector>                          Click element by CSS selector
+  clicktext <text>                          Click by visible text
+  clickwatch <sel> <text> <img> [ms]        Click + watch for toast, screenshot when found
+  dblclick <selector>                       Double-click
+  type <selector> <text>                    Click, clear, type with keystrokes
+  fill <selector> <text>                    Fill input value directly
+  reactfill <selector> <value>              Fill React-controlled input (native setter + events)
+  clear <selector>                          Clear input
+  select <selector> <value>                 Select by value
+  selectlabel <selector> <label>            Select by visible label
+  focus | blur | hover | press | tab        Keyboard/focus helpers
+  scrolldown [px] | scrollup [px]           Scroll page
+  scrollinside <selector> [px]              Scroll within element (modals, panels)
+
+Capture:
+  screenshot <path>                         Viewport screenshot
+  fullscreenshot <path>                     Full-page screenshot
+  burst <count> <delayMs> <prefix>          Rapid sequential screenshots
+  diff <img1> <img2> [output]               Visual pixel diff between two screenshots
+
+Observation:
+  inspect [selector]                        List interactive elements with CSS selectors
+  html <selector>                           Get outer HTML
+  find <text>                               Find elements containing text
+  formstate [selector]                      Dump form field values
+  activeelement                             Get currently focused element
+  gettext | getvalue | getattr              Read element content
+  isvisible | isenabled | count             Check element state
+  title | url                               Page metadata
+  evaluate <js>                             Run JavaScript in page context
+  evaluate -b <base64>                      Run base64-encoded JavaScript
+  evaluate --stdin                          Read JavaScript from stdin
+  watchfor <text> <img> [ms]                Watch for text via MutationObserver, screenshot when found
+  waitfor <selector> [ms]                   Wait for selector to appear
+  wait <ms>                                 Pause execution
+
+Tab Management:
+  tabs                                      List all tabs
+  newtab [url]                              Open new tab
+  switchtab <index>                         Switch to tab by index
+  closetab [index]                          Close tab
+
+Frame Management:
+  frame <selector>                          Switch to iframe
+  mainframe                                 Back to main frame
+
+State Management:
+  statesave <path>                          Save cookies + localStorage to JSON
+  stateload <path>                          Restore cookies + localStorage from JSON
+  cookies [clear | set <json>]              Get/set/clear cookies
+  localstorage [clear | set <k> <v> | get <k>]  Get/set/clear localStorage
+
+Dialog:
+  dialog [accept|dismiss|ignore]            Configure dialog behavior or read last dialog
+
+Viewport:
+  viewport <width> <height>                 Set viewport size
+
+Batch (execute multiple commands, auto-screenshot each, produce tiled composite):
+  <sessionId> batch '<cmd1> ;; <cmd2> ;; ...' [screenshot-prefix]
+
+Flow recording and replay (deterministic state recovery):
+  <sessionId> saveflow <name> '<cmd1> ;; <cmd2> ;; ...'
+  <sessionId> replay <flow.json> [screenshot-prefix]`);
+  process.exit(1);
+}
+
+async function main() {
+  // Global commands
+  if (rawArgs[0] === "launch") {
+    const sessionDirIdx = rawArgs.indexOf("--session-dir");
+    const sessionDir = sessionDirIdx !== -1 ? rawArgs[sessionDirIdx + 1] : "test-reports";
+
+    // Collect flags to forward to pw-server.ts
+    const forwardFlags: string[] = [];
+    const LAUNCH_ONLY_FLAGS = new Set(["launch", "--session-dir"]);
+    for (let i = 1; i < rawArgs.length; i++) {
+      if (LAUNCH_ONLY_FLAGS.has(rawArgs[i])) {
+        if (rawArgs[i] === "--session-dir") i++;
+        continue;
+      }
+      forwardFlags.push(rawArgs[i]);
+    }
+
+    // Close all existing sessions before launching
+    const existingFiles = readdirSync(SESSIONS_DIR).filter(f => f.endsWith(".json"));
+    for (const file of existingFiles) {
+      const existingId = file.replace(".json", "");
+      const existingInfo = readSession(existingId);
+      if (existingInfo) {
+        try {
+          await fetch(`http://localhost:${existingInfo.port}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cmd: "close", args: [] }),
+          });
+        } catch {
+          try { process.kill(existingInfo.pid); } catch {}
+        }
+        try { unlinkSync(join(SESSIONS_DIR, file)); } catch {}
+      }
+    }
+
+    const id = randomBytes(4).toString("hex");
+    const { spawn } = await import("child_process");
+    const serverScript = join(import.meta.dir, "pw-server.ts");
+    const child = spawn("bun", [serverScript, id, sessionDir, ...forwardFlags], {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    child.unref();
+
+    const result = await new Promise<string>((resolve, reject) => {
+      let data = "";
+      child.stdout!.on("data", (chunk: Buffer) => {
+        data += chunk.toString();
+        if (data.includes("\n")) resolve(data.trim());
+      });
+      child.on("error", reject);
+      setTimeout(() => reject(new Error("Timeout waiting for server start")), 30_000);
+    });
+
+    child.stdout!.destroy();
+    const info = JSON.parse(result);
+    console.log(info.sessionId);
+    process.exit(0);
+  }
+
+  if (rawArgs[0] === "sessions") {
+    const files = readdirSync(SESSIONS_DIR).filter(f => f.endsWith(".json"));
+    if (files.length === 0) { console.log("No active sessions."); process.exit(0); }
+    const alive: string[] = [];
+    for (const file of files) {
+      const id = file.replace(".json", "");
+      const info = readSession(id);
+      if (!info) continue;
+      try {
+        await fetch(`http://localhost:${info.port}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cmd: "url", args: [] }) });
+        alive.push(id);
+      } catch {
+        try { unlinkSync(join(SESSIONS_DIR, file)); } catch {}
+      }
+    }
+    console.log(alive.length ? alive.join("\n") : "No active sessions.");
+    process.exit(0);
+  }
+
+  // Session-scoped commands
+  const sessionId = rawArgs[0];
+  const cmd = rawArgs[1];
+  let args = rawArgs.slice(2);
+  if (!cmd) { console.error("Usage: pw <sessionId> <command> [args...]"); process.exit(1); }
+
+  const info = readSession(sessionId);
+  if (!info) { console.error(`Session '${sessionId}' not found.`); process.exit(1); }
+
+  // ── stdin support for evaluate ─────────────────────────────────────────
+  if (cmd === "evaluate" && args.includes("--stdin")) {
+    const stdinContent = await Bun.stdin.text();
+    args = args.filter(a => a !== "--stdin");
+    args.push(stdinContent);
+  }
+
+  // ── batch command ───────────────────────────────────────────────────────
+  if (cmd === "batch") {
+    const commandsStr = args[0];
+    const screenshotPrefix = args[1] || "batch";
+
+    if (!commandsStr) {
+      console.error("Usage: pw <session> batch '<cmd1> ;; <cmd2> ;; ...' [screenshot-prefix]");
+      process.exit(1);
+    }
+
+    const commands = commandsStr.split(";;").map(s => s.trim()).filter(Boolean).map(part => {
+      const tokens = part.split(/\s+/);
+      return { cmd: tokens[0], args: tokens.slice(1) };
+    });
+
+    const resp = await fetch(`http://localhost:${info.port}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "batch", commands, args: [screenshotPrefix] }),
+    });
+
+    const text = await resp.text();
+    if (!resp.ok) { console.error(text); process.exit(1); }
+
+    const result = JSON.parse(text);
+    for (const step of result.steps) {
+      const status = step.success ? "OK" : "FAIL";
+      console.log(`[${status}] Step ${step.step}: ${step.cmd} ${step.args.join(" ")} → ${step.screenshot}`);
+      if (step.error) console.log(`  Error: ${step.error}`);
+    }
+    if (result.tiledScreenshot) console.log(`Tiled: ${result.tiledScreenshot}`);
+    if (result.stoppedAtStep) console.log(`Stopped at step ${result.stoppedAtStep} due to error.`);
+    process.exit(result.stoppedAtStep ? 1 : 0);
+  }
+
+  // ── saveflow command ─────────────────────────────────────────────────────
+  if (cmd === "saveflow") {
+    const flowName = args[0];
+    const commandsStr = args[1];
+
+    if (!flowName || !commandsStr) {
+      console.error("Usage: pw <session> saveflow <name> '<cmd1> ;; <cmd2> ;; ...'");
+      process.exit(1);
+    }
+
+    const commands = commandsStr.split(";;").map(s => s.trim()).filter(Boolean).map(part => {
+      const tokens = part.split(/\s+/);
+      return { cmd: tokens[0], args: tokens.slice(1) };
+    });
+
+    const resp = await fetch(`http://localhost:${info.port}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "saveflow", commands, args: [flowName] }),
+    });
+
+    const text = await resp.text();
+    if (!resp.ok) { console.error(text); process.exit(1); }
+
+    const result = JSON.parse(text);
+    console.log(`Flow saved: ${result.json}`);
+    console.log(`Script:     ${result.script}`);
+    process.exit(0);
+  }
+
+  // ── replay command ──────────────────────────────────────────────────────
+  if (cmd === "replay") {
+    const flowFile = args[0];
+    const screenshotPrefix = args[1] || "replay";
+
+    if (!flowFile) {
+      console.error("Usage: pw <session> replay <flow.json> [screenshot-prefix]");
+      process.exit(1);
+    }
+
+    if (!existsSync(flowFile)) {
+      console.error(`Flow file not found: ${flowFile}`);
+      process.exit(1);
+    }
+
+    const commands = JSON.parse(readFileSync(flowFile, "utf-8"));
+
+    const resp = await fetch(`http://localhost:${info.port}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "batch", commands, args: [screenshotPrefix] }),
+    });
+
+    const text = await resp.text();
+    if (!resp.ok) { console.error(text); process.exit(1); }
+
+    const result = JSON.parse(text);
+    for (const step of result.steps) {
+      const status = step.success ? "OK" : "FAIL";
+      console.log(`[${status}] Step ${step.step}: ${step.cmd} ${step.args.join(" ")} → ${step.screenshot}`);
+      if (step.error) console.log(`  Error: ${step.error}`);
+    }
+    if (result.tiledScreenshot) console.log(`Tiled: ${result.tiledScreenshot}`);
+    if (result.stoppedAtStep) {
+      console.log(`Replay stopped at step ${result.stoppedAtStep}. Falling back to step-by-step.`);
+      process.exit(1);
+    }
+    console.log(`Replay complete. ${result.steps.length} steps executed.`);
+    process.exit(0);
+  }
+
+  // ── standard single command ─────────────────────────────────────────────
+  try {
+    const result = await sendCommand(info.port, cmd, args);
+    console.log(result);
+  } catch (err: any) {
+    console.error(err.message);
+    process.exit(1);
+  }
+}
+
+main().catch(err => { console.error(`Error: ${err.message}`); process.exit(1); });

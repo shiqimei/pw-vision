@@ -1,0 +1,12 @@
+{
+  "name": "pw-vision",
+  "version": "0.1.0",
+  "description": "Vision-driven browser automation — mouse/keyboard coordinates first, powered by Playwright",
+  "scripts": {
+    "pw": "./scripts/pw"
+  },
+  "dependencies": {
+    "playwright-core": "^1.58.2",
+    "exceljs": "^4.4.0"
+  }
+}
